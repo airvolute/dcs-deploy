@@ -873,11 +873,9 @@ class DcsDeploy:
                 self.external_device = ""
                 self.external_device = "--external-device nvme0n1p1 "
                 if self.args.ab_partition == True:
-                    # setup multiple app partitions
                     self.ext_partition_layout = os.path.relpath('tools/kernel_flash/flash_l4t_nvme_rootfs_ab.xml')
                 else:
-                    # setup no multiple app partitions
-                    self.ext_partition_layout = os.path.relpath('tools/kernel_flash/flash_l4t_t234_nvme.xml')
+                    self.ext_partition_layout = os.path.relpath('tools/kernel_flash/flash_l4t_nvme.xml')
             else:
                 print("Unknown storage [%s]! exitting" % self.config['storage'])
                 exit(9)
@@ -886,56 +884,86 @@ class DcsDeploy:
         if self.config['device'] in ['orin_nx', 'orin_nx_super', 'orin_nx_super_maxn', 'orin_nx_8gb', 'orin_nx_8gb_super', 'orin_nx_8gb_super_maxn', 'orin_nano_8gb', 'orin_nano_8gb_super', 'orin_nano_4gb', 'orin_nano_4gb_super']:
             self.rootdev = "external" #specify "internal" - boot from  on-board device (eMMC/SDCARD), "external" - boot from external device. For more see flash.sh examples
 
+        # two pass image generation (internal QSPI pass, then external NVMe pass),
+        self.flashing_network = ""
+        if self.config['storage'] == 'nvme':
+            self.flashing_network = "--network usb0"
+
+        self.internal_flash_options = ""
+        if "orin" in self.config['device']:
+            # based on docu from tools/kerenel_flash/README_initrd_flash.txt and note for Orin (Workflow 4)
+            bootloader_path = "bootloader/t186ref/cfg/flash_t234_qspi.xml"
+            if self.config['l4t_version'] == '62':
+                bootloader_path = "bootloader/generic/cfg/flash_t234_qspi.xml"
+            self.internal_flash_options = f'-p "-c {bootloader_path} --no-systemimg"'
+        elif self.config['device'] == "xavier_nx":
+            self.internal_flash_options = '-p "-c bootloader/t186ref/cfg/flash_t194_uefi_qspi_p3668.xml"'
+
     def generate_images(self):
-        self.prepare_status.change_group("images")
+        self.prepare_status.change_group("gen-images")
         # check commandline parameter if they are same as previous and images are already generated skip generation
         if self.prepare_status.is_identifier_same_as_prev(["--regen", "--force"]) and self.prepare_status.get_status() == True:
             print("Images already generated! Skipping generating images!")
             return 0
 
-        self.prepare_status.set_processing_step("generate_images")
         print("-"*80)
         print("Generating images! ...")
-        ret = -2
 
         # Note: --no-flash parameter allows us to only generate images which will be used for flashing new devices
         # flash internal emmc"
         if self.config['storage'] == 'emmc':
+            self.prepare_status.set_processing_step("generate_images-emmc")
             ret = cmd_exec(f"sudo ./{self.flash_script_path} --no-flash --showlogs {self.board_name} {self.rootdev}")
+            self.prepare_status.set_status(ret, last_step= True)
+            return ret
+
         # flash external nvme drive
-        elif self.config['storage'] == 'nvme':
-            #file to check: initrdflashparam.txt - contains last enterred parameters
-            env_vars = []
-            opt_app_size_arg = ""
-            external_only = "--external-only" # flash only external device
-            
-            if self.args.ab_partition == True:
-                env_vars = "ROOTFS_AB=1"
-                if self.args.rootfs_type == "minimal":
-                    opt_app_size = 4
-                else:
-                    opt_app_size = 8
-                opt_app_size_arg = f"-S {opt_app_size}GiB"
-                external_only = "" # flash internal and external device
-                #self.rootdev = "external" # set UUID device in kernel commandline: rootfs=PARTUUID=<external-uuid>
+        #file to check: initrdflashparam.txt - contains last enterred parameters
+        env_vars = []
+        opt_app_size_arg = ""
 
-            if self.args.app_size is not None:
-                opt_app_size_arg = f"-S {self.args.app_size}GiB"
+        if self.args.ab_partition == True:
+            env_vars = "ROOTFS_AB=1"
+            if self.args.rootfs_type == "minimal":
+                opt_app_size = 4
+            else:
+                opt_app_size = 8
+            opt_app_size_arg = f"-S {opt_app_size}GiB"
+            #self.rootdev = "external" # set UUID device in kernel commandline: rootfs=PARTUUID=<external-uuid>
 
-            if self.args.ext_num_sectors is not None:
-                env_vars.append(f"EXT_NUM_SECTORS={self.args.ext_num_sectors}")    
+        if self.args.app_size is not None:
+            opt_app_size_arg = f"-S {self.args.app_size}GiB"
 
-            if self.config['device'] in ['orin_nx', 'orin_nx_super', 'orin_nx_super_maxn', 'orin_nx_8gb', 'orin_nx_8gb_super', 'orin_nx_8gb_super_maxn', 'orin_nano_8gb', 'orin_nano_8gb_super', 'orin_nano_4gb', 'orin_nano_4gb_super']:
-                external_only = "" # don't flash only external device
-                
-            sudo_prefix = "sudo"
-            if len(env_vars) > 0:
-                sudo_prefix = "sudo env " + " ".join(env_vars)
+        if self.args.ext_num_sectors is not None:
+            env_vars.append(f"EXT_NUM_SECTORS={self.args.ext_num_sectors}")
 
-            cmd_exec("pwd")
-            ret = cmd_exec(f"{sudo_prefix} ./{self.flash_script_path} {opt_app_size_arg} --no-flash {external_only} {self.external_device} " +
-                           f"-c {self.ext_partition_layout} {self.orin_options} --showlogs {self.board_name} {self.rootdev}", print_command=True)
+        sudo_prefix = "sudo"
+        if len(env_vars) > 0:
+            sudo_prefix = "sudo env " + " ".join(env_vars)
+
+        # 1) internal device (QSPI) images
+        print("Generating internal device images! ...")
+        print("-"*80)
+        self.prepare_status.set_processing_step("generate_images-internal")
+        ret = cmd_exec(f"{sudo_prefix} ./{self.flash_script_path} --no-flash {self.flashing_network} {self.internal_flash_options} --showlogs {self.board_name} internal", print_command=True)
+        print(f"cmd_exec returned:{ret}")
+        self.prepare_status.set_status(ret)
+        if ret != 0:
+            print(f"Error occured while generating image!({ret}) Exitting!")
+            exit(1)
+
+        # 2) external device (NVMe) images, appended to the internal ones
+        print("-"*80)
+        print("Going to generate external device images! ...")
+        self.prepare_status.set_processing_step("generate_images-external")
+        ret = cmd_exec(f"{sudo_prefix} ./{self.flash_script_path} {opt_app_size_arg} --no-flash {self.flashing_network} --showlogs " +
+                        f"{self.external_device} -c {self.ext_partition_layout} --external-only --append {self.board_name} {self.rootdev}", print_command=True)
+        print(f"cmd_exec returned:{ret}")
         self.prepare_status.set_status(ret, last_step= True)
+        print("*"*80)
+        if ret != 0:
+            print(f"Error occured while generating image!({ret}) Exitting!")
+            exit(1)
         return ret
     
     def generate_massflash(self):
@@ -1027,7 +1055,7 @@ class DcsDeploy:
         self.prepare_status.set_processing_step("flash_only")
         # Run sudo identification if not enterred
         cmd_exec("/usr/bin/sudo /usr/bin/id > /dev/null")
-        ret = cmd_exec(f"sudo {self.flash_script_path} --flash-only {self.external_device} {self.orin_options} {self.board_name} {self.rootdev}", print_command=True)
+        ret = cmd_exec(f"sudo {self.flash_script_path} --flash-only {self.external_device} {self.flashing_network} {self.board_name} {self.rootdev}", print_command=True)
         self.prepare_status.set_status(ret, last_step= True)
 
     def airvolute_flash(self):
