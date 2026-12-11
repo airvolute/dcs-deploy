@@ -210,6 +210,11 @@ class DcsDeploy:
         self.load_db()
         self.local_overlay_dir = os.path.join('.', 'local', 'overlays')
         if self.args.command != 'list':
+            # TODO: fix paths with whitespace instead of rejecting them (commands are run as shell strings)
+            for path in [os.getcwd(), os.path.expanduser('~'), self.args.rootfs or ""]:
+                if any(c.isspace() for c in path):
+                    print(f"ERROR! Path with whitespace would fail: '{path}'. Stopping!")
+                    exit(1)
             self.load_selected_config()
             self.init_filesystem()
             self.check_optional_arguments()
