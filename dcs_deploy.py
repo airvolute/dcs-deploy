@@ -9,19 +9,40 @@ from threading import Thread, Event
 import time
 from urllib.parse import urlparse
 import sys as _sys
+import yaml
+from typing import Dict, List, Optional, Union, Tuple
+from pathlib import Path
 
 dcs_deploy_version = "3.0.0"
 
 
 # example: retcode = cmd_exec("sudo tar xpf %s --directory %s" % (self.rootfs_file_path, self.rootfs_extract_dir))
-def cmd_exec(command_line:str, print_command = False) -> int:
+# NOTE: return value changes when capture_output is set!
+def cmd_exec(command_line: str, print_command: bool = False, capture_output: bool = False) -> Union[int, Tuple[int, Optional[str]], Optional[str]]:
+    """
+    Executes a shell command.
+
+    Args:
+        command_line: Command to run as a string.
+        print_command: Print the command before executing.
+        capture_output: If True, captures and returns stdout.
+
+    Returns:
+        - int: exit code only, if capture_output=False
+        - tuple: (exit code, stdout output as string, stderr as string), if capture_output=True
+    """
     if print_command:
-        print("calling: " + command_line)
+        print("calling:", command_line)
+
     try:
-        return subprocess.call(command_line, shell=True)
+        result = subprocess.run( command_line, shell=True, capture_output=capture_output, text=True)
+        if capture_output:
+            return result.returncode, result.stdout, result.stderr
+        else: # for backward compatibility use single return code
+            return result.returncode
+
     except Exception as e:
-        print("Command %s execution failed!!. Error %s" % (command_line, str(e)))
-        print("Exitting!")
+        print(f"Command '{command_line}' execution failed! Error: {e}")
         exit(5)
 
 def check_and_create_symlink(link_path, target_path):
@@ -87,9 +108,10 @@ class ProcessingStatus:
         self.group = initial_group
         self.status_file_name = status_file_name
         self.current_identifier = default_identifier
+        self.last_step = False
         self.load()
 
-        
+
     def load(self):
         if os.path.isfile(self.status_file_name):
             with open(self.status_file_name, "r") as status_file:
@@ -98,7 +120,16 @@ class ProcessingStatus:
             self.status = {}
         self._init_identifier()
         self._init_group_status()
-    
+        self._init_valid_retval()
+
+    def _init_valid_retval(self):
+
+        if "valid_retval" in self.status:
+            self.valid_retval = self.status["valid_retval"]
+        else:
+            self.valid_retval = {}
+        self.status["valid_retval"] = self.valid_retval
+
     def _init_identifier(self):
         if "identifier" in self.status:
             self.prev_identifier = self.status["identifier"]
@@ -164,29 +195,40 @@ class ProcessingStatus:
 
     
     def set_processing_step(self, processing_step_name:str):
+        print("-"*35 + f" {self.group} - {processing_step_name} " + "-"*35)
         self.last_processing_step = processing_step_name
         self.status[self.group]["last_processing_step"] = processing_step_name
         self.status[self.group]["states"][processing_step_name] = -1
         self.status[self.group]["status"] = False
         self.save()
 
-    def set_status(self, status:int, processing_step_name:str = None, last_step = False):
+    def set_last_step(self):
+        self.last_step = True
+
+    def get_last_step(self):
+        return self.last_step
+
+    def set_status(self, status:int, processing_step_name:str = None, last_step = False, valid_retval:List = []):
         if processing_step_name == None:
             processing_step_name = self.last_processing_step
         states = self.status[self.group]["states"]
         states[processing_step_name] = status
-        if last_step == True:
+        if len(valid_retval):
+            self.valid_retval[processing_step_name] = valid_retval
+        if self.last_step == True or last_step == True:
+            self.last_step = False
             # check all status codes
             self.check_status()
         self.save()
-    
+
     def check_status(self, group = None):
         if group == None:
             group = self.group
         states = self.status[group]["states"]
         self.status[group]["status"] = True
         for key in states:
-            if states[key] != 0:
+            valid_retval = [0] if key not in self.valid_retval else self.valid_retval[key]
+            if states[key] not in valid_retval:
                 self.status[group]["status"] = False
                 break
     
@@ -199,6 +241,235 @@ class ProcessingStatus:
             group = self.group
         return self.status[group]["status"]
    
+class OverlayFunction:
+    def __init__(self, name: str, fn_type:str, overlay_name: str, cmd: str, args: List[str], env:str,  options: List):
+        self.name = name
+        self.overlay_name = overlay_name
+        self.cmd = cmd
+        self.args = args
+        self.type = fn_type
+        self.env = env
+        self.options = options
+        self.app_dir=os.getcwd() # at beginning current directory is set to app
+
+    def resolve(self, keymap: Dict[str, str], general_args, overlay_base_dir : Path) -> str:
+        print(overlay_base_dir)
+        resolved_args = []
+        for arg in self.args:
+            if arg.startswith("<") and arg.endswith(">"):
+                key = arg.strip("<>")
+                if key not in keymap:
+                    raise ValueError(f"[{self.name}] Missing value for key: <{key}> in overlay '{self.overlay_name}'")
+                resolved_args.append(keymap[key])
+            else:
+                resolved_args.append(arg)
+        
+        return f"{self.app_dir}/{overlay_base_dir}/{self.overlay_name}/{self.cmd} {general_args} {' '.join(resolved_args)}"
+
+
+class FunctionOverlayRegistry:
+    def __init__(self, overlays_base_path, overlay_args):
+        self.keymap = {}
+        self._fucnt_overlays: List[str] = []
+        self._registry: Dict[str, List[OverlayFunction]] = {}
+        self.overlays_base_path : Path = Path(overlays_base_path)
+        self.register_yaml: str = "register.yaml"
+        self.overlay_args = overlay_args
+        #override if needed
+        self.valid_fn_names = {'flash-gen-prepare', 'flash-gen-prepare-is-needed', 'img-gen-internal', 'img-gen-internal-prepare', 'img-gen-external', 'img-gen-cleanup', 'get-img-type'}
+
+
+    def register_overlay(self, overlay_name: str):
+        if overlay_name in self._fucnt_overlays:
+            raise ValueError(f"Overlay '{overlay_name}' already registered")
+        
+        
+        overlay_register_file_path = self.overlays_base_path / overlay_name / self.register_yaml
+        if not overlay_register_file_path.exists():
+            print(f"Overlay '{overlay_name}' do not register functions")
+            return 1
+
+        
+        with open(overlay_register_file_path, 'r') as f:
+            data = yaml.safe_load(f)
+
+        #
+        fn_list =  data.get('functions', {}).items()
+        for fn_name, fn_data in fn_list:
+            if fn_name not in self.valid_fn_names:
+                raise ValueError(f"Function '{fn_name}' is not allowed")
+
+            cmd = fn_data.get('cmd', "")
+            args = fn_data.get('args', [])
+            env = fn_data.get('get-env', "")
+            fn_type = fn_data.get('type',"")
+            options = fn_data.get('options',[])
+
+            fn = OverlayFunction(fn_name, fn_type, overlay_name, cmd, args, env, options)
+            self._registry.setdefault(fn_name, []).append(fn)
+
+        self._fucnt_overlays.append(overlay_name)
+        print(f"Overlay {overlay_name} register functions:")
+        print(fn_list)
+        return 0
+
+    def is_registred(self, overlay_name:str):
+        if overlay_name in self._fucnt_overlays:
+            return True
+        return False
+
+    def set_special_vars(self, keymap: Dict[str, str]):
+        """Set known values for placeholders like BOARD_CONFIG_NAME"""
+        self.keymap = keymap
+    
+    def add_special_var(self, var: Dict[str, str] ):
+        self.keymap = {**self.keymap, **var }
+
+    def get(self, fn_name: str) -> List[Dict]:
+        out=[]
+        for fn in self._registry[fn_name]:
+            if fn.type == "lt4-initrd-params":
+                out.append(
+                    {
+                        "overlay": fn.overlay_name,
+                        "cmd": fn.resolve(self.keymap, self.overlay_args,  self.overlays_base_path),
+                        "env":fn.env
+                    })
+            elif fn.type == "cmd":
+                out.append(
+                    {
+                        "overlay": fn.overlay_name,
+                        "cmd": fn.resolve(self.keymap, self.overlay_args, self.overlays_base_path),
+                    })
+            elif fn.type == "option":
+                out.append(fn.options)
+        return out
+
+class FunctionOverlaysFlashGen(FunctionOverlayRegistry):
+    def __init__(self, overlays_base_path, overlay_args, processing_status: ProcessingStatus):
+        super().__init__(overlays_base_path, overlay_args)
+        self.processing_status = processing_status
+        self.valid_functions={}
+        self.valid_functions["lt4_initrd_params"] = ["img-gen-internal", "img-gen-external"]
+        self.valid_functions["cmd"] = ["img-gen-cleanup", "img-gen-internal-prepare", "flash-gen-prepare-is-needed", "flash-gen-prepare"]
+        self.valid_functions["option"] = ["get-img-type"]
+        self.setup_valid_fn_names()
+        self.call_cnt={}
+
+    def setup_valid_fn_names(self):
+        self.valid_fn_names = {
+            fn_name
+            for fn_list in self.valid_functions.values()
+            for fn_name in fn_list
+        }
+
+    def _verify_overlay_fn_type(self, fn: OverlayFunction, required_fn_type: str):
+            if fn.type != required_fn_type:
+                self.processing_status.set_status(-1, last_step=True)
+                raise ValueError(f"Error occured when verifying registred overlay function - {fn.name} - overlay must be {fn.type} type only!")
+    
+    def inc_call_cnt(self, fn_name, fn_type):
+        keyword=f"{fn_name}.{fn_type}"
+        self.call_cnt[keyword] = (self.call_cnt[keyword] +  1) if keyword in self.call_cnt else 0
+        return self.call_cnt[keyword]
+        
+    
+    def resolve_lt4_initrd_params(self, fn_name, overlay_name = None) -> Dict:
+        fn_type = "lt4-initrd-params"
+        out_msg=""
+        env=""
+        if fn_name not in self._registry:
+            print(f"Calling {fn_name} not registered in function overlays!")
+            return {"args":out_msg, "env": env}
+         
+        overlay_fncts = self._registry[fn_name]
+        # test if registred for odmfuse
+        if len(overlay_fncts) == 0:
+            return None
+        
+        is_last_step_set = self.processing_status.get_last_step()
+
+        for fn in overlay_fncts:
+            # if specified only one function is called
+            if overlay_name != None:
+                if overlay_name != fn.overlay_name:
+                    continue
+            self.processing_status.set_processing_step(f"fn_overlay@{fn_name}.{fn_type}_{self.inc_call_cnt(fn_name, fn_type)}")
+            self._verify_overlay_fn_type(fn, fn_type)
+            multi_ret = cmd_exec(fn.resolve(self.keymap, self.overlay_args,  self.overlays_base_path), capture_output=True, print_command=True)
+            print(f"overlay function '{fn.overlay_name}.{fn.name}.{fn.type}' returned:{multi_ret}")
+            ret, out_msg_partial, stderr_msg = multi_ret
+            if ret != 0:
+                self.processing_status.set_status(-2, last_step=True)
+                raise ValueError(f"Error occured when callig overlay function '{fn.overlay_name}' - {stderr_msg} - {ret}")
+            out_msg += f"{out_msg_partial} "
+            if fn.env != None:
+                env += f"{fn.env} "
+            self.processing_status.set_status(ret, last_step = is_last_step_set)
+        return {"args":out_msg, "env": env}
+    
+    def resolve_cmd(self, fn_name, overlay_name = None) -> Dict:
+        fn_type = "cmd"
+        if fn_name not in self._registry:
+            print(f"Calling {fn_name} not registered in function overlays!")
+            return None
+        overlay_fncts = self._registry[fn_name]
+
+        is_last_step_set = self.processing_status.get_last_step()
+
+        out_ret=0
+        for fn in overlay_fncts:
+            # if specified only one function is called
+            if overlay_name != None:
+                if overlay_name != fn.overlay_name:
+                    continue
+            self.processing_status.set_processing_step(f"fn_overlay@{fn_name}.{fn_type}_{self.inc_call_cnt(fn_name, fn_type)}")
+            self._verify_overlay_fn_type(fn, fn_type)
+            ret = cmd_exec(fn.resolve(self.keymap, self.overlay_args,  self.overlays_base_path), print_command=True)
+            print(f"overlay function '{fn.overlay_name}.{fn.name}.{fn.type}' returned:{ret}")
+            if fn_name == "flash-gen-prepare-is-needed" and ret > 1: # just 0, or 1 are valid, others are errors, then exit app:
+                self.processing_status.set_status(ret, last_step=True, valid_retval = [0, 1])
+                raise ValueError(f"Error occured when callig overlay function '{fn.overlay_name}'. Please check previous messages.")
+            out_ret += ret
+            self.processing_status.set_status(ret, last_step = is_last_step_set, valid_retval = [0, 1] if fn_name == "flash-gen-prepare-is-needed" else [])
+        return ret
+    
+    def resolve_options(self, fn_name, overlay_name = None) -> str:
+        fn_type = "option"
+        out = []
+        if fn_name not in self._registry:
+            print(f"Calling {fn_name} not registered in function overlays!")
+            return out
+
+        overlay_fncts = self._registry[fn_name]
+
+        is_last_step_set = self.processing_status.get_last_step()
+        
+        for fn in overlay_fncts:
+            # if specified only one function is called
+            if overlay_name != None:
+                if overlay_name != fn.overlay_name:
+                    continue
+            self.processing_status.set_processing_step(f"fn_overlay@{fn_name}.{fn_type}_{self.inc_call_cnt(fn_name, fn_type)}")
+            self._verify_overlay_fn_type(fn, fn_type)
+            out.append(" ".join(fn.options))
+            self.processing_status.set_status(0, last_step = is_last_step_set)
+        return out
+    
+    def exec_function(self, fn_name:str, overlay_name:str):
+        if fn_name in  self.valid_functions["lt4_initrd_params"]:
+            return self.resolve_lt4_initrd_params(fn_name, overlay_name)
+        elif fn_name in self.valid_functions["option"]:
+            return self.resolve_options(fn_name, overlay_name)
+        elif fn_name in self.valid_functions["cmd"]:
+            ret = self.resolve_cmd(fn_name, overlay_name)
+            if ret == None:
+                print(f"overlay fn. {fn_name} is not registred!")
+            return ret
+        else:
+            raise(ValueError(f"Uknown function name! ({fn_name})"))
+            
+    
 class DcsDeploy:
     def __init__(self):
         self.check_dependencies()
@@ -307,12 +578,6 @@ class DcsDeploy:
                 print("Example: --ext_num_sectors 2000409264")
                 print("Exitting!")
                 exit(6)
-
-        if self.args.rootfs is not None and self.args.app_size is None:
-            print('''
-                  WARNING! You did not specify --app_size parameter. 
-                  You may get 'No space left on device' error while flashing custom rootfs.
-                  ''')
 
     def process_optional_args(self):
         if self.args.version == True:
@@ -576,6 +841,8 @@ class DcsDeploy:
 
     def prepare_sources_production(self):
         if self.prepare_status.get_status() == True and self.prepare_status.is_identifier_same_as_prev(["--regen", "--force"]):
+            print("registering local overlays!")
+            self.register_local_overlays()
             print("Binaries already prepared!. Skipping!")
             return 0
         else:
@@ -630,6 +897,7 @@ class DcsDeploy:
         ret_all += ret
 
         print('Installing overlays ...')
+        self.register_local_overlays()
         ret = self.install_overlays(is_last_install_step = True)
         ret_all += ret
         if(ret_all):
@@ -776,6 +1044,60 @@ class DcsDeploy:
         ret = cmd_exec(cmd, print_command=True)
         return ret
 
+    def get_base_overlay_params(self):
+        return " ".join((
+                self.rootfs_extract_dir,
+                self.args.target_device,
+                self.args.jetpack,
+                self.args.hwrev,
+                self.args.board_expansion,
+                self.args.storage,
+                self.args.rootfs_type))
+
+    def register_local_overlays(self):
+        """
+        Register function overlays: local overlays (directories) from the config that contain
+        register.yaml add hook functions, which are called during image generation.
+        """
+        overlays = self.list_local_overlays()
+
+        # prepare function overlays
+        self.functionOnverlays = FunctionOverlaysFlashGen(self.local_overlay_dir, self.get_base_overlay_params(), self.prepare_status)
+
+        for item in overlays["dirs"]: #function overlays support only directories
+            if isinstance(item, dict):
+                overlay_name = next(iter(item)) #return key when config is used eg. item = {"secureboot": {"config": "custom.yaml"}} -> "secureboot"
+            else:
+                overlay_name = item
+            self.functionOnverlays.register_overlay(overlay_name)
+
+    def exec_fn_overlay(self, fn_name, overlay_name=None):
+        try:
+            ret = self.functionOnverlays.exec_function(fn_name, overlay_name)
+        except Exception as e:
+            print(f"Calling overlay was not successfull: {e}")
+            print("Exitting!")
+            exit(2)
+        return ret
+
+    def call_fn_overlay_img_gen_interal_prepare(self):
+        # for rfs enc, eks image should be prepared before generating images
+        ret = self.exec_fn_overlay("img-gen-internal-prepare")
+        if ret == None:
+            print("Skipping fn overlay call 'img-gen-internal-prepare'!")
+            return
+
+        if ret != 0:
+            print(f"ERROR! - Fn Overlay img-gen-internal-prepare returned:{ret}")
+            exit(ret)
+
+        # call cleanup if necessary for function overlay
+        ret = self.exec_fn_overlay("img-gen-cleanup")
+        if ret != None:
+            print(f"Fn Overlay img-gen-cleanup returned:{ret}")
+        else:
+            print("Skipping fn overlay call 'img-gen-cleanup'")
+
     def print_config(self, config, items):
         for item in items:
             print("%s: %s" % (item, config[item]))
@@ -889,6 +1211,9 @@ class DcsDeploy:
         if self.config['device'] in ['orin_nx', 'orin_nx_super', 'orin_nx_super_maxn', 'orin_nx_8gb', 'orin_nx_8gb_super', 'orin_nx_8gb_super_maxn', 'orin_nano_8gb', 'orin_nano_8gb_super', 'orin_nano_4gb', 'orin_nano_4gb_super']:
             self.rootdev = "external" #specify "internal" - boot from  on-board device (eMMC/SDCARD), "external" - boot from external device. For more see flash.sh examples
 
+        # placeholder <BOARD_CONFIG_NAME> for function overlay arguments
+        self.functionOnverlays.add_special_var({"BOARD_CONFIG_NAME":self.board_name})
+
         # two pass image generation (internal QSPI pass, then external NVMe pass),
         self.flashing_network = ""
         if self.config['storage'] == 'nvme':
@@ -949,10 +1274,24 @@ class DcsDeploy:
         # 1) internal device (QSPI) images
         print("Generating internal device images! ...")
         print("-"*80)
+        # get command specific options from funct overlay img-gen-internal-prepare
+        self.call_fn_overlay_img_gen_interal_prepare()
+
+        # get command specific options for l4t_initrd_flash from funct overlay img-gen-internal
+        overlay_params = self.exec_fn_overlay("img-gen-internal")
+        print(f"Fn Overlay img-gen-internal parameters:{overlay_params}")
+
         self.prepare_status.set_processing_step("generate_images-internal")
-        ret = cmd_exec(f"{sudo_prefix} ./{self.flash_script_path} --no-flash {self.flashing_network} {self.internal_flash_options} --showlogs {self.board_name} internal", print_command=True)
+        ret = cmd_exec(f"{sudo_prefix} {overlay_params['env']} ./{self.flash_script_path} --no-flash {self.flashing_network} {overlay_params['args']} {self.internal_flash_options} --showlogs {self.board_name} internal", print_command=True)
         print(f"cmd_exec returned:{ret}")
         self.prepare_status.set_status(ret)
+
+        # call cleanup if necessary for function overlay (also when generation failed)
+        overlay_flash_cleanup_ret = self.exec_fn_overlay("img-gen-cleanup")
+        if overlay_flash_cleanup_ret != None:
+            print(f"Fn Overlay img-gen-cleanup returned:{overlay_flash_cleanup_ret}")
+        else:
+            print("Skipping fn.overlay call 'img-gen-cleanup'")
         if ret != 0:
             print(f"Error occured while generating image!({ret}) Exitting!")
             exit(1)
@@ -960,11 +1299,25 @@ class DcsDeploy:
         # 2) external device (NVMe) images, appended to the internal ones
         print("-"*80)
         print("Going to generate external device images! ...")
+        # get command specific options from funct overlay img-gen-external
+        overlay_params = self.exec_fn_overlay("img-gen-external")
+        print(f"Fn Overlay img-gen-external parameters:{overlay_params}")
+
         self.prepare_status.set_processing_step("generate_images-external")
-        ret = cmd_exec(f"{sudo_prefix} ./{self.flash_script_path} {opt_app_size_arg} --no-flash {self.flashing_network} --showlogs " +
+        ret = cmd_exec(f"{sudo_prefix} {overlay_params['env']} ./{self.flash_script_path} {opt_app_size_arg} --no-flash {self.flashing_network} {overlay_params['args']} --showlogs " +
                         f"{self.external_device} -c {self.ext_partition_layout} --external-only --append {self.board_name} {self.rootdev}", print_command=True)
         print(f"cmd_exec returned:{ret}")
-        self.prepare_status.set_status(ret, last_step= True)
+        self.prepare_status.set_status(ret)
+
+        # call cleanup if necessary for function overlay (also when generation failed)
+        overlay_flash_cleanup_ret = self.exec_fn_overlay("img-gen-cleanup")
+        if overlay_flash_cleanup_ret != None:
+            print(f"Fn Overlay img-gen-cleanup returned:{overlay_flash_cleanup_ret}")
+        else:
+            print("Skipping fn. Overlay img-gen-cleanup")
+
+        # all steps of this group are recorded now (including function overlay calls) - evaluate the group status
+        self.prepare_status.set_status(ret, "generate_images-external", last_step= True)
         print("*"*80)
         if ret != 0:
             print(f"Error occured while generating image!({ret}) Exitting!")
