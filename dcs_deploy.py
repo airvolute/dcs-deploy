@@ -568,7 +568,6 @@ class DcsDeploy:
         stop_event.set()
         l4t_animation_thread.join()
         return ret
-        
 
     def prepare_sources_production(self):
         if self.prepare_status.get_status() == True and self.prepare_status.is_identifier_same_as_prev(["--regen", "--force"]):
@@ -592,36 +591,45 @@ class DcsDeploy:
         print('This part needs sudo privilegies:')
         # Run sudo identification
         cmd_exec("/usr/bin/sudo /usr/bin/id > /dev/null")
-        
+
         self.prepare_status.set_processing_step("apply_binaries")
         ret = cmd_exec("/usr/bin/sudo " + self.apply_binaries_path)
         self.prepare_status.set_status(ret)
-
+        ret_all = ret
         print('Applying Airvolute overlay ...')
         self.prepare_airvolute_overlay()
-        
+
         self.prepare_status.set_processing_step("apply_binaries_t")
         ret = cmd_exec("/usr/bin/sudo " + self.apply_binaries_path + " -t False")
         self.prepare_status.set_status(ret)
+        ret_all += ret
 
         print('Creating default user ...')
         self.prepare_status.set_processing_step("creating_default_user")
         ret = cmd_exec("sudo " + self.create_user_script_path + " -u dcs_user -p dronecore -n dcs --accept-license")
         self.prepare_status.set_status(ret)
+        ret_all += ret
 
         if self.get_resource_url('nv_ota_tools') != None:
             print('Applying Nvidia OTA tools ...')
             ret = self.extract_resource('nv_ota_tools')
+            ret_all += ret
 
         # Regenerate ssh access in rootfs
         print("Purging ssh keys, this part needs sudo privilegies:")
+        self.prepare_status.set_processing_step("purging_ssh_keys")
         cmd_exec("/usr/bin/sudo /usr/bin/id > /dev/null")
-        ret += cmd_exec("sudo resources/purge_ssh_keys.sh " + 
+        ret = cmd_exec("sudo resources/purge_ssh_keys.sh " +
                  os.path.join(self.rootfs_extract_dir, 'home', 'dcs_user','.ssh'))
-
+        self.prepare_status.set_status(ret)
+        ret_all += ret
 
         print('Installing overlays ...')
         ret = self.install_overlays(is_last_install_step = True)
+        ret_all += ret
+        if(ret_all):
+            print(f"Errors were found when calling prepare_sources_production - {ret_all}")
+            exit(1)
 
     def prepare_airvolute_overlay(self):
         return self.extract_resource('airvolute_overlay')
@@ -709,7 +717,7 @@ class DcsDeploy:
             print(f"installing overlay {overlay} finished{with_error} ret:({ret})")
 
             if ret:
-                exit(10)
+                return 10
 
         files = overlays["files"]
         cnt = len(files)
@@ -728,7 +736,8 @@ class DcsDeploy:
             with_error = "." if not ret else " with error!"
             print(f"installing overlay {overlay} finished{with_error} ret:({ret})")
             if ret:
-                exit(11)
+                return 11
+        return 0
 
     def install_overlay_file(self, overlay_name, custom_args=None):
         if custom_args is None:
