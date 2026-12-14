@@ -200,6 +200,8 @@ To try this out you can add ` [{"custom_arguments_showcase.sh": {"custom_arg1": 
 ### Hardware Supporting Layer (systemctls, udev rules and more)
 This layer consist of two local overlays `dcs_first_boot` and `hardware_support_layer`. `hardware_support_layer` is a set of services, udevs and other tools that are run at the first boot of the device. 
 
+Packages are added in `hardware_support_layer/resources/debs/<name>/` together with a `compatible` file, either as a `.deb` file or as a `.txt` file with package names (one per line, plain names without `=version` or `:arch`). Packages from `.txt` files are installed with `apt-get` running inside the rootfs (through `qemu-user-static`), so they come from the rootfs's own apt sources for the selected JetPack, not from the host. This needs internet access on the host during the preparation.
+
 
 #### Some important services from `hardware_support_layer`:
 
