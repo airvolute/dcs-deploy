@@ -183,21 +183,31 @@ add_udev() {
 }
 
 add_deb() {
-    local deb_name=$1     # The name of the .deb package (e.g., package_name.deb)
-    local deb_path=$2     # The full path to the .deb package
+    local deb_name=$1     # The name of the .deb package (e.g., package_name.deb) or .txt
+    local deb_path=$2     # The full path to the .deb or .txt file
 
-    # Perform cross-architecture installation into the L4T rootfs
-    echo "Installing $deb_name into ${L4T_rootfs_path}/"
-    sudo dpkg --root="${L4T_rootfs_path}" --force-architecture -i "$deb_path"
+    # What apt installs: the .deb file itself, or the one package name in the .txt file (e.g., ufw).
+    local package
+    if [[ $deb_name == *.txt ]]; then
+        package=$(xargs < "$deb_path") # xargs drops the spaces and newlines around the name.
+    else
+        package=$deb_path
+    fi
 
-    # Check if the installation succeeded
-    if [[ $? -ne 0 ]]; then
+    if [[ -z $package ]]; then
+        echo "No package in $deb_name, skipping"
+        return 0
+    fi
+
+    # Install with apt running inside the L4T rootfs: it also downloads the missing dependencies, from the rootfs's own apt sources
+    echo "Installing $deb_name into ${L4T_rootfs_path}/ with apt"
+    if ! sudo bash "$LIB_PATH/apt_install_in_rootfs.sh" "$L4T_rootfs_path" "$package"; then
         echo "Error: Failed to install $deb_name into ${L4T_rootfs_path}/"
         exit 1
     fi
 
-    # Add the package name to the JSON tracking file
-    add_deb_to_json "$deb_name"
+    # Add to the JSON tracking file: the package name, or the .deb file name
+    add_deb_to_json "$(basename "$package")"
     echo "Successfully installed $deb_name into ${L4T_rootfs_path}/"
 }
 
@@ -270,7 +280,7 @@ for patch_dir in $patches_dirs; do
                 fi
             elif [[ $patch_dir == *"debs"* ]]; then
                 echo "Adding deb patch: $patch_dir"
-                deb_name=$(find "$patch_dir" -maxdepth 1 -type f -name "*.deb" -exec basename {} \;)
+                deb_name=$(find "$patch_dir" -maxdepth 1 -type f \( -name "*.deb" -o -name "*.txt" \) -exec basename {} \;)
                 deb_path="$patch_dir/$deb_name"
 
                 if [[ -f $deb_path ]]; then
