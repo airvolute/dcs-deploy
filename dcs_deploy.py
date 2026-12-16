@@ -531,6 +531,9 @@ class DcsDeploy:
         'If this option is used, no flashing will be done. Instead, a package for mass flashing will be created. '
         subparser.add_argument('--massflash_devices', type=int, choices=range(2, 50), metavar='[2-50]', help=massflash_devices_help)
 
+        subparser.add_argument('--bootloader_only', action='store_true', help='Flash only the bootloader (QSPI).')
+        subparser.add_argument('--disk_only', action='store_true', help='Flash only the disk (NVMe).')
+
     def create_parser(self):
         """
         Create an ArgumentParser and all its options
@@ -840,7 +843,7 @@ class DcsDeploy:
         return ret
 
     def prepare_sources_production(self):
-        if self.prepare_status.get_status() == True and self.prepare_status.is_identifier_same_as_prev(["--regen", "--force"]):
+        if self.prepare_status.get_status() == True and self.prepare_status.is_identifier_same_as_prev(["--regen", "--force", "--bootloader_only", "--disk_only"]):
             print("registering local overlays!")
             self.register_local_overlays()
             print("Binaries already prepared!. Skipping!")
@@ -1232,7 +1235,7 @@ class DcsDeploy:
     def generate_images(self):
         self.prepare_status.change_group("gen-images")
         # check commandline parameter if they are same as previous and images are already generated skip generation
-        if self.prepare_status.is_identifier_same_as_prev(["--regen", "--force"]) and self.prepare_status.get_status() == True:
+        if self.prepare_status.is_identifier_same_as_prev(["--regen", "--force", "--bootloader_only", "--disk_only"]) and self.prepare_status.get_status() == True:
             print("Images already generated! Skipping generating images!")
             return 0
 
@@ -1411,9 +1414,15 @@ class DcsDeploy:
         print("Flash images! ...")
         self.prepare_status.change_group("flash")
         self.prepare_status.set_processing_step("flash_only")
+        # Flash only one part of the already generated images, if requested
+        flash_part_option = ""
+        if self.args.bootloader_only:
+            flash_part_option = "--qspi-only"
+        elif self.args.disk_only:
+            flash_part_option = "--external-only"
         # Run sudo identification if not enterred
         cmd_exec("/usr/bin/sudo /usr/bin/id > /dev/null")
-        ret = cmd_exec(f"sudo {self.flash_script_path} --flash-only {self.external_device} {self.flashing_network} {self.board_name} {self.rootdev}", print_command=True)
+        ret = cmd_exec(f"sudo {self.flash_script_path} --flash-only {flash_part_option} {self.external_device} {self.flashing_network} {self.board_name} {self.rootdev}", print_command=True)
         self.prepare_status.set_status(ret, last_step= True)
 
     def airvolute_flash(self):
